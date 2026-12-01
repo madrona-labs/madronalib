@@ -15,7 +15,7 @@ namespace ml
 // host. In an app, this can be called only when there are time / rate changes.
 
 void AudioContext::ProcessTime::setTimeAndRate(const double ppqPos, const double bpmIn,
-                                               bool isPlaying)
+                                               bool isPlaying, size_t pendingSamples)
 {
   // working around a bug I can't reproduce, so I'm covering all the bases.
   if (((ml::isNaN(ppqPos)) || (ml::isInfinite(ppqPos))) ||
@@ -25,23 +25,38 @@ void AudioContext::ProcessTime::setTimeAndRate(const double ppqPos, const double
     return;
   }
 
+  // how far the host has run since the last call. A caller using ProcessTime
+  // without an AudioContext reports no host frames, so count its blocks.
+  const size_t elapsed = (hostFramesSincePreviousTime_ > 0) ? hostFramesSincePreviousTime_
+                                                           : samplesSincePreviousTime_;
+
+  // A call that repeats the last position when no time has passed, as a call of
+  // no frames does, is not a stop and has nothing new to say.
+  if ((elapsed == 0) && (ppqPos == ppqPos1_) && (isPlaying == playing1_))
+  {
+    bpm = bpmIn;
+    return;
+  }
+
   bpm = bpmIn;
   bool active = (ppqPos1_ != ppqPos) && isPlaying;
   bool justStarted = isPlaying && !playing1_;
 
-  double ppqPhase = 0.;
   if (active)
   {
-    if (ppqPos > 0.f)
+    // The rate comes from the host's tempo. Measuring it from the positions of
+    // successive calls is a fallback for a host that gives no tempo.
+    double rate = ((bpm > 0.) && (sampleRate > 0.)) ? bpm / (60. * sampleRate) : 0.;
+    if ((rate <= 0.) && active1_ && (elapsed > 0) && (ppqPos > ppqPos1_))
     {
-      ppqPhase = ppqPos - floor(ppqPos);
-    }
-    else
-    {
-      ppqPhase = ppqPos;
+      rate = ml::clamp((ppqPos - ppqPos1_) / static_cast<double>(elapsed), 0., 1.);
     }
 
-    omega_ = ppqPhase;
+    // The host's position is for the first frame of its buffer. Any frames still
+    // waiting to be processed come before that, and the next block starts with them.
+    const double blockStartPos = ppqPos - static_cast<double>(pendingSamples) * rate;
+    const double hostPhase =
+        (blockStartPos > 0.) ? blockStartPos - floor(blockStartPos) : blockStartPos;
 
     if (justStarted)
     {
@@ -50,35 +65,64 @@ void AudioContext::ProcessTime::setTimeAndRate(const double ppqPos, const double
       // there is still some weirdness when we try to lock onto other 16ths.
       samplesSinceStart = 0;
       omega_ = 0.;
-      double dsdt = (1. / sampleRate);
-      double minutesPerSample = dsdt / 60.;
-      dpdt_ = bpm * minutesPerSample;
+      dpdt_ = rate;
+      correctionSamplesLeft_ = 0;
+    }
+    else if (!active1_)
+    {
+      omega_ = hostPhase;
+      dpdt_ = rate;
+      correctionSamplesLeft_ = 0;
     }
     else
     {
-      double dPhase = ppqPhase - ppqPhase1_;
-      if (dPhase < 0.)
+      // We are running, so the phasor is already where it expects the host to be.
+      // The phasor does not take the host's phase directly. Hosts cut time into
+      // buffers of any size, and a phasor set anew for each one moves unevenly and
+      // can step backwards, which reads as a wrap to anything following it.
+      // Instead it keeps running, and its rate is adjusted to close what error
+      // there is. It jumps only when the host's position does.
+      double error = hostPhase - static_cast<double>(omega_);
+      error -= round(error);
+
+      constexpr double kJumpDistance{0.05};
+      if (fabs(error) > kJumpDistance)
       {
-        dPhase += 1.;
+        omega_ = hostPhase;
+        dpdt_ = rate;
+        correctionSamplesLeft_ = 0;
       }
-      dpdt_ = ml::clamp(dPhase / static_cast<double>(samplesSincePreviousTime_), 0., 1.);
+      else
+      {
+        // close the error over a time longer than the host's buffers, so the
+        // correction can't overshoot before the next call
+        constexpr double kMinCorrectionSamples{2048.};
+        const double correctionSamples = std::max(kMinCorrectionSamples, 2. * elapsed);
+        dpdt_ = ml::clamp(rate + error / correctionSamples, rate * 0.5, rate * 2.);
+        correctionSamplesLeft_ = static_cast<int64_t>(correctionSamples);
+      }
     }
+    rate_ = rate;
+
+    // the unwrapped position starts each block where the playhead is
+    nextPosition_ = blockStartPos;
   }
   else
   {
     omega_ = -1.;
     dpdt_ = 0.;
+    rate_ = 0.;
+    correctionSamplesLeft_ = 0;
+    nextPosition_ = ppqPos;
   }
 
-  // the unwrapped position starts each host buffer at the playhead
-  nextPosition_ = ppqPos;
   running = active;
 
   ppqPos1_ = ppqPos;
-  ppqPhase1_ = ppqPhase;
   active1_ = active;
   playing1_ = isPlaying;
   samplesSincePreviousTime_ = 0;
+  hostFramesSincePreviousTime_ = 0;
 }
 
 void AudioContext::ProcessTime::clear(void)
@@ -88,6 +132,10 @@ void AudioContext::ProcessTime::clear(void)
   playing1_ = false;
   running = false;
   quarterNotesPerSample = 0.;
+  rate_ = 0.;
+  correctionSamplesLeft_ = 0;
+  samplesSincePreviousTime_ = 0;
+  hostFramesSincePreviousTime_ = 0;
 }
 
 // generate phasors from the input parameters
@@ -102,8 +150,15 @@ void AudioContext::ProcessTime::makeTimeSignals()
       omega_ -= 1.f;
     }
   }
-  // the unwrapped position moves at the host's tempo. The rate measured for
-  // the phasor is wrong for one buffer whenever the playhead jumps.
+  // a correction to the rate lasts until the error is closed, however long it
+  // is until the next call
+  if (correctionSamplesLeft_ > 0)
+  {
+    correctionSamplesLeft_ -= kFramesPerBlock;
+    if (correctionSamplesLeft_ <= 0) dpdt_ = rate_;
+  }
+
+  // the unwrapped position moves at the host's tempo
   quarterNotesPosition = nextPosition_;
   quarterNotesPerSample = (running && (sampleRate > 0.)) ? bpm / (60. * sampleRate) : 0.;
   nextPosition_ += quarterNotesPerSample * kFramesPerBlock;
@@ -158,7 +213,9 @@ void AudioContext::resizeBuffers(size_t nInputs, size_t nOutputs, size_t maxFram
 
 void AudioContext::updateTime(const double ppqPos, const double bpmIn, bool isPlaying)
 {
-  currentTime.setTimeAndRate(ppqPos, bpmIn, isPlaying);
+  // the position is for the first frame of the host's next buffer, which follows
+  // any frames still waiting for a whole block
+  currentTime.setTimeAndRate(ppqPos, bpmIn, isPlaying, inputSamplesAccumulated_);
 }
 
 void AudioContext::clear()
@@ -193,6 +250,8 @@ void AudioContext::process(const float** externalInputs, float** externalOutputs
   if (nOutputs < 1) return;
   if (!externalOutputs) return;
   if (externalFrames > (int)maxFramesPerBlock_) return;
+
+  currentTime.addHostFrames(externalFrames);
 
   // events posted from other threads join the channels here, on this thread, so
   // the event buffers are only ever touched from the audio thread.

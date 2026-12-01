@@ -452,3 +452,378 @@ TEST_CASE("madronalib/core/audiocontext/tempolock_follows_position", "[audiocont
     REQUIRE(y[kFramesPerBlock - 1] == 0.f);
   }
 }
+
+// ================================================================
+//  the beat phasor under hosts that vary their buffer sizes
+// ================================================================
+
+namespace
+{
+// One process call as a host makes it: the frame count, and the transport at
+// the first frame.
+struct HostCall
+{
+  int frames;
+  double position;
+  double bpm;
+  bool playing;
+};
+
+// What a synth sees when it follows the beat phasor with a TempoLock, as Aalto's
+// sequencer does.
+struct ClockResult
+{
+  double lockCycles{0};    // cycles the TempoLock's output made
+  double beatCycles{0};    // cycles the beat phasor made
+  int backwardSteps{0};    // times the beat phasor went backwards while running
+  int stoppedBlocks{0};    // blocks reading stopped
+  int blocks{0};
+  float lastBeatPhase{0};
+};
+
+// distance from a to b going forwards around the cycle
+float forwardDistance(float a, float b)
+{
+  float d = b - a;
+  if (d < 0.f) d += 1.f;
+  return d;
+}
+
+ClockResult runHostCalls(const std::vector<HostCall>& calls, float ratio, double sr = kTimeSr)
+{
+  AudioContext ctx(0, 2);
+  ctx.setSampleRate(sr);
+  TempoLock lock;
+  ClockResult r;
+  float beat1{-1.f};
+  float lock1{-1.f};
+
+  std::vector<float> outL(kMaxIOFramesDefault), outR(kMaxIOFramesDefault);
+  float* outs[2] = {outL.data(), outR.data()};
+
+  for (const auto& call : calls)
+  {
+    ctx.updateTime(call.position, call.bpm, call.playing);
+    ctx.process(nullptr, outs, call.frames, [&](AudioContext* c) {
+      SignalBlock beat = c->getBeatPhase();
+      SignalBlock clock = lock(beat, ratio, static_cast<float>(1. / sr));
+      r.blocks++;
+      if (beat[0] == -1.f)
+      {
+        r.stoppedBlocks++;
+        beat1 = lock1 = -1.f;
+        return;
+      }
+      for (int i = 0; i < kFramesPerBlock; ++i)
+      {
+        if (beat1 != -1.f)
+        {
+          // a step of more than half a cycle forwards is a step backwards
+          float d = forwardDistance(beat1, beat[i]);
+          if (d > 0.5f)
+          {
+            r.backwardSteps++;
+            d -= 1.f;
+          }
+          r.beatCycles += d;
+          r.lockCycles += forwardDistance(lock1, clock[i]);
+        }
+        beat1 = beat[i];
+        lock1 = clock[i];
+      }
+      r.lastBeatPhase = beat[kFramesPerBlock - 1];
+    });
+  }
+  return r;
+}
+
+// a small repeatable random number generator
+struct TestRandom
+{
+  uint32_t state{12345};
+  // a whole number in [lo, hi]
+  int operator()(int lo, int hi)
+  {
+    state = state * 1664525u + 1013904223u;
+    return lo + static_cast<int>((state >> 8) % static_cast<uint32_t>(hi - lo + 1));
+  }
+};
+
+// A host playing from a position for a number of frames, at a steady tempo, cut
+// into calls by a function that picks each frame count.
+template <typename F>
+std::vector<HostCall> playSteadily(double start, int totalFrames, F nextFrames,
+                                   double bpm = kTimeBpm, double sr = kTimeSr)
+{
+  std::vector<HostCall> calls;
+  int done = 0;
+  while (done < totalFrames)
+  {
+    int frames = std::min<int>(nextFrames(), totalFrames - done);
+    calls.push_back({frames, start + done * bpm / (60. * sr), bpm, true});
+    done += frames;
+  }
+  return calls;
+}
+
+constexpr int kTestSeconds{20};
+constexpr int kTestFrames{static_cast<int>(kTimeSr) * kTestSeconds};
+constexpr double kTestBeats{kTestSeconds * kTimeBpm / 60.};
+
+// The clock is right when the TempoLock made the cycles the tempo asks for and
+// the phasor under it never stopped or went backwards.
+void requireSteadyClock(const ClockResult& r, float ratio)
+{
+  INFO("lock cycles " << r.lockCycles << ", beat cycles " << r.beatCycles << ", backward steps "
+                      << r.backwardSteps << ", stopped blocks " << r.stoppedBlocks);
+  REQUIRE(r.backwardSteps == 0);
+  REQUIRE(r.stoppedBlocks == 0);
+  REQUIRE(r.beatCycles == Approx(kTestBeats).epsilon(0.01));
+  REQUIRE(r.lockCycles == Approx(kTestBeats * ratio).epsilon(0.01));
+
+  // and the phasor ends on the host's phase. These hosts start at 0, so the last
+  // sample of the last block is one sample short of the frames processed.
+  const double endPosition = (r.blocks * kFramesPerBlock - 1) * kTimeBpm / (60. * kTimeSr);
+  REQUIRE(phaseDistance(r.lastBeatPhase, static_cast<float>(fmod(endPosition, 1.))) < 0.002f);
+}
+}  // namespace
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_steady_buffers", "[audiocontext]")
+{
+  // a host that sends the same buffer size every time, as most do
+  for (int size : {64, 128, 512, 441, 1024})
+  {
+    for (float ratio : {1.f, 4.f})
+    {
+      INFO("buffer size " << size << ", ratio " << ratio);
+      auto calls = playSteadily(0., kTestFrames, [&]() { return size; });
+      requireSteadyClock(runHostCalls(calls, ratio), ratio);
+    }
+  }
+}
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_variable_buffers", "[audiocontext]")
+{
+  // FL Studio cuts each audio buffer into pieces of any size
+  for (float ratio : {1.f, 4.f})
+  {
+    INFO("ratio " << ratio);
+    {
+      INFO("pieces of 1 to 512");
+      TestRandom rnd;
+      auto calls = playSteadily(0., kTestFrames, [&]() { return rnd(1, 512); });
+      requireSteadyClock(runHostCalls(calls, ratio), ratio);
+    }
+    {
+      INFO("pieces of 1 to 63, all shorter than a block");
+      TestRandom rnd;
+      auto calls = playSteadily(0., kTestFrames, [&]() { return rnd(1, 63); });
+      requireSteadyClock(runHostCalls(calls, ratio), ratio);
+    }
+    {
+      INFO("mostly large buffers with an occasional short one");
+      TestRandom rnd;
+      auto calls = playSteadily(0., kTestFrames,
+                                [&]() { return (rnd(0, 9) == 0) ? rnd(1, 40) : 512; });
+      requireSteadyClock(runHostCalls(calls, ratio), ratio);
+    }
+  }
+}
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_repeated_position", "[audiocontext]")
+{
+  // a call of no frames repeats the position of the call after it. It is not a stop.
+  const float ratio = 4.f;
+  auto steady = playSteadily(0., kTestFrames, []() { return 512; });
+  std::vector<HostCall> calls;
+  for (size_t i = 0; i < steady.size(); ++i)
+  {
+    if (i % 7 == 3) calls.push_back({0, steady[i].position, kTimeBpm, true});
+    calls.push_back(steady[i]);
+  }
+  requireSteadyClock(runHostCalls(calls, ratio), ratio);
+}
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_stops_and_jumps", "[audiocontext]")
+{
+  const float ratio = 1.f;
+  TestRandom rnd;
+  const int framesPerBeat = static_cast<int>(kTimeSr * 60. / kTimeBpm);
+
+  // four beats from beat 8, then the playhead goes back to beat 8 for four more:
+  // the phasor makes eight cycles and ends on a beat
+  auto calls = playSteadily(8., framesPerBeat * 4, [&]() { return rnd(1, 512); });
+  auto again = playSteadily(8., framesPerBeat * 4, [&]() { return rnd(1, 512); });
+  calls.insert(calls.end(), again.begin(), again.end());
+  auto r = runHostCalls(calls, ratio);
+  REQUIRE(r.stoppedBlocks == 0);
+  REQUIRE(r.beatCycles == Approx(8.).margin(0.05));
+  REQUIRE(phaseDistance(r.lastBeatPhase, 0.f) < 0.01f);
+
+  // stopped: the phasor reads -1
+  std::vector<HostCall> stopped;
+  for (int i = 0; i < 20; ++i) stopped.push_back({512, 3., kTimeBpm, false});
+  auto s = runHostCalls(stopped, ratio);
+  REQUIRE(s.stoppedBlocks == s.blocks);
+
+  // playing with a playhead that does not move also reads stopped
+  std::vector<HostCall> stuck;
+  for (int i = 0; i < 20; ++i) stuck.push_back({512, 3., kTimeBpm, true});
+  auto k = runHostCalls(stuck, ratio);
+  REQUIRE(k.stoppedBlocks >= k.blocks - 8);
+}
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_follows_a_locate", "[audiocontext]")
+{
+  // the playhead moves to another phase of the beat: the phasor is there within
+  // the host's next buffer
+  TestRandom rnd;
+  auto calls = playSteadily(0., 48000, [&]() { return rnd(1, 512); });
+  const int framesAfter = 4800;
+  auto after = playSteadily(20.4, framesAfter, [&]() { return rnd(1, 512); });
+  calls.insert(calls.end(), after.begin(), after.end());
+  auto r = runHostCalls(calls, 1.f);
+
+  // the frames processed after the locate, less the last block's last sample
+  const int totalFrames = 48000 + framesAfter;
+  const int framesIn = r.blocks * kFramesPerBlock - 48000 - 1;
+  REQUIRE(framesIn > 0);
+  REQUIRE(totalFrames - r.blocks * kFramesPerBlock < kFramesPerBlock);
+  const double endPosition = 20.4 + framesIn * kTimeBpm / (60. * kTimeSr);
+  REQUIRE(phaseDistance(r.lastBeatPhase, static_cast<float>(fmod(endPosition, 1.))) < 0.002f);
+}
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_tempo", "[audiocontext]")
+{
+  const float ratio = 4.f;
+
+  // a host that gives no tempo: the rate is measured from its positions
+  {
+    TestRandom rnd;
+    auto calls = playSteadily(0., kTestFrames, [&]() { return rnd(1, 512); });
+    for (auto& c : calls) c.bpm = 0.;
+    auto r = runHostCalls(calls, ratio);
+    REQUIRE(r.stoppedBlocks == 0);
+    REQUIRE(r.beatCycles == Approx(kTestBeats).epsilon(0.01));
+    REQUIRE(r.lockCycles == Approx(kTestBeats * ratio).epsilon(0.02));
+  }
+
+  // a host whose tempo is 2% off the rate its position moves at: the position wins
+  {
+    TestRandom rnd;
+    auto calls = playSteadily(0., kTestFrames, [&]() { return rnd(1, 512); });
+    for (auto& c : calls) c.bpm = kTimeBpm * 1.02;
+    auto r = runHostCalls(calls, ratio);
+    REQUIRE(r.backwardSteps == 0);
+    REQUIRE(r.beatCycles == Approx(kTestBeats).epsilon(0.01));
+    REQUIRE(r.lockCycles == Approx(kTestBeats * ratio).epsilon(0.01));
+  }
+
+  // a tempo that changes while playing
+  {
+    TestRandom rnd;
+    std::vector<HostCall> calls;
+    double position = 0.;
+    for (int done = 0; done < kTestFrames;)
+    {
+      const int frames = rnd(1, 512);
+      const double bpm = 90. + 60. * done / kTestFrames;
+      calls.push_back({frames, position, bpm, true});
+      position += frames * bpm / (60. * kTimeSr);
+      done += frames;
+    }
+    auto r = runHostCalls(calls, ratio);
+    REQUIRE(r.backwardSteps == 0);
+    REQUIRE(r.stoppedBlocks == 0);
+    REQUIRE(r.beatCycles == Approx(position).epsilon(0.01));
+    REQUIRE(r.lockCycles == Approx(position * ratio).epsilon(0.01));
+  }
+}
+
+// ================================================================
+//  the beat phasor under a host like FL Studio
+// ================================================================
+
+namespace
+{
+// Process calls like those FL Studio 20 makes, from a recording of it running a
+// VST3 at 44100 Hz. It cuts time at every 512 frames, its audio buffer, and also
+// at every 212 frames, so a buffer arrives in two or three pieces of any size:
+// 212 212 88, 124 212 176, 36 212 212 52 and so on. The position it gives each
+// piece is exact. It also cuts at the end of a loop, where the position goes back
+// to the start. Its first call after play is pressed still has the stopped position.
+std::vector<HostCall> flStudioCalls(double bpm, double sr, double loopBeats, int loops)
+{
+  constexpr int kBufferFrames{512};
+  constexpr int kPieceFrames{212};
+  const double beatsPerFrame = bpm / (60. * sr);
+  const int loopFrames = static_cast<int>(loopBeats / beatsPerFrame);
+
+  std::vector<HostCall> calls;
+
+  // stopped at the start of the loop
+  for (int i = 0; i < 10; ++i) calls.push_back({kPieceFrames, 0., bpm, false});
+
+  // t counts all frames since play was pressed and sets the cuts
+  int t = 0;
+  for (int loop = 0; loop < loops; ++loop)
+  {
+    for (int inLoop = 0; inLoop < loopFrames;)
+    {
+      const int toBuffer = kBufferFrames - (t % kBufferFrames);
+      const int toPiece = kPieceFrames - (t % kPieceFrames);
+      const int frames = std::min({toBuffer, toPiece, loopFrames - inLoop});
+      calls.push_back({frames, inLoop * beatsPerFrame, bpm, true});
+      inLoop += frames;
+      t += frames;
+    }
+  }
+
+  // stopped where it ended
+  for (int i = 0; i < 10; ++i) calls.push_back({kPieceFrames, 0., bpm, false});
+  return calls;
+}
+}  // namespace
+
+TEST_CASE("madronalib/core/audiocontext/beat_phasor_fl_studio", "[audiocontext]")
+{
+  // four passes of a one-bar loop at 130 bpm
+  const double sr = 44100.;
+  const double bpm = 130.;
+  auto calls = flStudioCalls(bpm, sr, 4., 4);
+
+  // the pieces are of many sizes, a good part of them shorter than a block
+  int shortCalls{0};
+  for (const auto& c : calls)
+  {
+    if (c.frames < static_cast<int>(kFramesPerBlock)) shortCalls++;
+  }
+  REQUIRE(shortCalls > static_cast<int>(calls.size()) / 10);
+
+  // the beats the host played: its frames while its playhead moved, at its tempo
+  double beats{0};
+  int playingFrames{0};
+  for (const auto& c : calls)
+  {
+    if (!c.playing) continue;
+    playingFrames += c.frames;
+    beats += c.frames * c.bpm / (60. * sr);
+  }
+  REQUIRE(beats == Approx(16.).margin(0.01));
+
+  for (float ratio : {1.f, 4.f})
+  {
+    auto r = runHostCalls(calls, ratio, sr);
+    INFO("ratio " << ratio << ", lock cycles " << r.lockCycles << ", beat cycles "
+                  << r.beatCycles << ", backward steps " << r.backwardSteps);
+
+    // the loop is a whole number of beats, so the phasor runs through it
+    REQUIRE(r.backwardSteps == 0);
+    REQUIRE(r.beatCycles == Approx(beats).epsilon(0.01));
+    REQUIRE(r.lockCycles == Approx(beats * ratio).epsilon(0.01));
+
+    // it runs only while the host plays. The first piece after play is pressed
+    // has the stopped position, and reads stopped.
+    REQUIRE(r.blocks - r.stoppedBlocks == Approx(playingFrames / kFramesPerBlock).margin(5));
+  }
+}
