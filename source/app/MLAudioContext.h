@@ -34,8 +34,15 @@ class AudioContext final
     ProcessTime() = default;
     ~ProcessTime() = default;
 
-    // Set the time and bpm. The time refers to the start of the current engine processing block.
-    void setTimeAndRate(const double ppqPos, const double bpmIn, bool isPlaying);
+    // Set the time and bpm. The time refers to the first frame of the host's next buffer.
+    // pendingSamples is the number of frames already received from the host and not
+    // yet processed: the next processing block starts that many frames before ppqPos.
+    void setTimeAndRate(const double ppqPos, const double bpmIn, bool isPlaying,
+                        size_t pendingSamples = 0);
+
+    // Count the frames of a host buffer. This tells a call with a repeated position
+    // and no time passed from a playhead that is not moving.
+    void addHostFrames(size_t frames) { hostFramesSincePreviousTime_ += frames; }
 
     // clear state
     void clear();
@@ -61,10 +68,12 @@ class AudioContext final
     float omega_{0};
     bool playing1_{false};
     bool active1_{false};
-    double dpdt_{0};
+    double dpdt_{0};  // rate of the phasor, including any correction
+    double rate_{0};  // rate of the host
+    int64_t correctionSamplesLeft_{0};
     size_t samplesSincePreviousTime_{0};
+    size_t hostFramesSincePreviousTime_{0};
     double ppqPos1_{-1.};
-    double ppqPhase1_{0};
     double nextPosition_{0};
   };
   
