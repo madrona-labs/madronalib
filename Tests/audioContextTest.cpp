@@ -3,8 +3,6 @@
 // Distributed under the MIT license: http://madrona-labs.mit-license.org/
 
 #include <atomic>
-#include <fstream>
-#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -743,54 +741,75 @@ TEST_CASE("madronalib/core/audiocontext/beat_phasor_tempo", "[audiocontext]")
 }
 
 // ================================================================
-//  the beat phasor under recordings of real hosts
+//  the beat phasor under a host like FL Studio
 // ================================================================
 
 namespace
 {
-// Read the process calls of a host from Tests/data/transport. The files are made from
-// recordings by the Transport Recorder example plugin in manzanita.
-std::vector<HostCall> readHostCalls(const std::string& name)
+// Process calls like those FL Studio 20 makes, from a recording of it running a
+// VST3 at 44100 Hz. It cuts time at every 512 frames, its audio buffer, and also
+// at every 212 frames, so a buffer arrives in two or three pieces of any size:
+// 212 212 88, 124 212 176, 36 212 212 52 and so on. The position it gives each
+// piece is exact. It also cuts at the end of a loop, where the position goes back
+// to the start. Its first call after play is pressed still has the stopped position.
+std::vector<HostCall> flStudioCalls(double bpm, double sr, double loopBeats, int loops)
 {
-  const std::string dir =
-      std::string(__FILE__).substr(0, std::string(__FILE__).find_last_of("/\\")) +
-      "/data/transport/";
+  constexpr int kBufferFrames{512};
+  constexpr int kPieceFrames{212};
+  const double beatsPerFrame = bpm / (60. * sr);
+  const int loopFrames = static_cast<int>(loopBeats / beatsPerFrame);
+
   std::vector<HostCall> calls;
-  std::ifstream file(dir + name);
-  std::string line;
-  while (std::getline(file, line))
+
+  // stopped at the start of the loop
+  for (int i = 0; i < 10; ++i) calls.push_back({kPieceFrames, 0., bpm, false});
+
+  // t counts all frames since play was pressed and sets the cuts
+  int t = 0;
+  for (int loop = 0; loop < loops; ++loop)
   {
-    if (line.empty() || line[0] == '#' || line[0] == 'f') continue;
-    std::replace(line.begin(), line.end(), ',', ' ');
-    std::istringstream fields(line);
-    HostCall c{};
-    int playing{0};
-    fields >> c.frames >> c.position >> c.bpm >> playing;
-    c.playing = (playing != 0);
-    calls.push_back(c);
+    for (int inLoop = 0; inLoop < loopFrames;)
+    {
+      const int toBuffer = kBufferFrames - (t % kBufferFrames);
+      const int toPiece = kPieceFrames - (t % kPieceFrames);
+      const int frames = std::min({toBuffer, toPiece, loopFrames - inLoop});
+      calls.push_back({frames, inLoop * beatsPerFrame, bpm, true});
+      inLoop += frames;
+      t += frames;
+    }
   }
+
+  // stopped where it ended
+  for (int i = 0; i < 10; ++i) calls.push_back({kPieceFrames, 0., bpm, false});
   return calls;
 }
 }  // namespace
 
 TEST_CASE("madronalib/core/audiocontext/beat_phasor_fl_studio", "[audiocontext]")
 {
-  // FL Studio 20 playing a one-bar loop at 130 bpm. It cuts its buffers of 512
-  // frames into two or three pieces of any size.
+  // four passes of a one-bar loop at 130 bpm
   const double sr = 44100.;
-  auto calls = readHostCalls("fl-studio-20-vst3-44100-loop.csv");
-  REQUIRE(calls.size() > 2000);
+  const double bpm = 130.;
+  auto calls = flStudioCalls(bpm, sr, 4., 4);
 
-  // the beats the host played: its frames while playing, at its tempo
+  // the pieces are of many sizes, a good part of them shorter than a block
+  int shortCalls{0};
+  for (const auto& c : calls)
+  {
+    if (c.frames < static_cast<int>(kFramesPerBlock)) shortCalls++;
+  }
+  REQUIRE(shortCalls > static_cast<int>(calls.size()) / 10);
+
+  // the beats the host played: its frames while its playhead moved, at its tempo
   double beats{0};
   int playingFrames{0};
   for (const auto& c : calls)
   {
     if (!c.playing) continue;
-    beats += c.frames * c.bpm / (60. * sr);
     playingFrames += c.frames;
+    beats += c.frames * c.bpm / (60. * sr);
   }
-  REQUIRE(beats > 15.);
+  REQUIRE(beats == Approx(16.).margin(0.01));
 
   for (float ratio : {1.f, 4.f})
   {
@@ -803,8 +822,8 @@ TEST_CASE("madronalib/core/audiocontext/beat_phasor_fl_studio", "[audiocontext]"
     REQUIRE(r.beatCycles == Approx(beats).epsilon(0.01));
     REQUIRE(r.lockCycles == Approx(beats * ratio).epsilon(0.01));
 
-    // it runs only while the host plays. The first buffer of playing still has the
-    // position the host stopped at, and reads stopped.
+    // it runs only while the host plays. The first piece after play is pressed
+    // has the stopped position, and reads stopped.
     REQUIRE(r.blocks - r.stoppedBlocks == Approx(playingFrames / kFramesPerBlock).margin(5));
   }
 }
