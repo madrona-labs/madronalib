@@ -83,6 +83,40 @@ TEST_CASE("madronalib/core/text/composeAccents", "[text]")
   REQUIRE(composeAccents("Y\xCC\x88") == TextFragment("\xC5\xB8"));
 }
 
+TEST_CASE("madronalib/core/text/collateAccents", "[text]")
+{
+  using textUtils::collate;
+  const TextFragment decomposed("gru\xCC\x88nfeld");
+  const TextFragment composed("gr\xC3\xBCnfeld");
+
+  // the two forms of the same name are equal: neither sorts before the other
+  REQUIRE(!collate(decomposed, composed));
+  REQUIRE(!collate(composed, decomposed));
+
+  // in either form the name sorts with its unaccented letter:
+  // after "gra" and "grunfeld", before "grunt" and "grv"
+  for (const TextFragment& name : {decomposed, composed})
+  {
+    REQUIRE(collate("gra", name));
+    REQUIRE(collate("grunfeld", name));
+    REQUIRE(!collate(name, "grunfeld"));
+    REQUIRE(collate(name, "grunt"));
+    REQUIRE(collate(name, "grv"));
+    REQUIRE(!collate("grv", name));
+  }
+
+  // Latin Extended-A: c + caron sorts with c
+  REQUIRE(collate("b", "c\xCC\x8C"));
+  REQUIRE(collate("\xC4\x8D", "d"));
+
+  // unaccented text sorts as before: letters in order, lower case first within a letter
+  REQUIRE(collate("abc", "abd"));
+  REQUIRE(collate("a", "A"));
+  REQUIRE(!collate("A", "a"));
+  REQUIRE(collate("ab", "abc"));
+  REQUIRE(!collate("abc", "abc"));
+}
+
 TEST_CASE("madronalib/core/text/numbers", "[text]")
 {
   // basic round-trip: addFinalNumber then stripFinalNumber recovers original
