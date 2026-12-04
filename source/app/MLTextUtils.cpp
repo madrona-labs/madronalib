@@ -921,10 +921,34 @@ std::vector<uint8_t> AES256CBCDecode(const std::vector<uint8_t>& cipher,
   return plaintext;
 }
 
-bool collate(const TextFragment& a, const TextFragment& b)
+// return the unaccented letter for a precomposed letter in our accent table,
+// or c itself for anything else.
+static CodePoint baseLetter(CodePoint c)
 {
+  if ((c < 0xC0) || (c > 0x17E)) return c;
+  for (const AccentRow& row : kAccentRows)
+  {
+    for (size_t i = 0; row.bases[i]; ++i)
+    {
+      if (static_cast<CodePoint>(row.composed[i]) == c) return static_cast<CodePoint>(row.bases[i]);
+    }
+  }
+  return c;
+}
+
+bool collate(const TextFragment& aIn, const TextFragment& bIn)
+{
+  // compose accents, so that a name sorts the same way whether it arrives
+  // decomposed (as file names do on macOS) or precomposed.
+  const TextFragment a = composeAccents(aIn);
+  const TextFragment b = composeAccents(bIn);
+
   auto ia = a.begin();
   auto ib = b.begin();
+
+  // order of the first pair of letters that differ only by accent: -1 if a's
+  // comes first, 1 if b's does, 0 if there is no such pair.
+  int accentOrder = 0;
 
   int iterEnds = 0;
   while (!iterEnds)
@@ -937,23 +961,34 @@ bool collate(const TextFragment& a, const TextFragment& b)
 
     if (ca != cb)
     {
-      // the code points differ.
-      // compare codepoints, produce a result and bail.
-      if (isLatin(ca) && isLatin(cb))
+      // the code points differ. an accented letter sorts with its
+      // unaccented letter.
+      CodePoint ba = baseLetter(ca);
+      CodePoint bb = baseLetter(cb);
+      if (isLatin(ba) && isLatin(bb))
       {
-        char la = tolower(ca);
-        char lb = tolower(cb);
+        char la = tolower(ba);
+        char lb = tolower(bb);
 
         if (la != lb)
         {
           // different letters
           return la < lb;
         }
-        else
+        else if (ba != bb)
         {
           // different cases but same letter. define lower case as less within
           // letter.
-          return ca > cb;
+          return ba > bb;
+        }
+        else
+        {
+          // same letter and case, different accents. this only decides the
+          // order if nothing later in the texts does. the unaccented letter
+          // has the lower code point and comes first.
+          if (!accentOrder) accentOrder = (ca < cb) ? -1 : 1;
+          ++ia;
+          ++ib;
         }
       }
       else
@@ -979,9 +1014,9 @@ bool collate(const TextFragment& a, const TextFragment& b)
       return false;
     case 2:  // a ended but not b: a < b.
       return true;
-    case 3:   // both ended, a == b.
+    case 3:   // both ended: equal, unless accents differ.
     default:  // impossible
-      return false;
+      return accentOrder < 0;
   }
   return false;
 }
