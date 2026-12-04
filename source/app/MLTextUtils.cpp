@@ -524,6 +524,104 @@ TextFragment replace(const TextFragment& frag, CodePoint toFind, CodePoint toRep
   return r;
 }
 
+// one row per combining mark: the base letters it can follow, and the
+// precomposed code point for each base in the same order.
+struct AccentRow
+{
+  CodePoint mark;
+  const char* bases;
+  const char16_t* composed;
+};
+
+static const AccentRow kAccentRows[] = {
+    // grave
+    {0x0300, "AEIOUaeiou", u"ÀÈÌÒÙàèìòù"},
+    // acute
+    {0x0301, "AEIOUYaeiouyCcLlNnRrSsZz",
+     u"ÁÉÍÓÚÝáéíóúý"
+     u"ĆćĹĺŃńŔŕŚśŹź"},
+    // circumflex
+    {0x0302, "AEIOUaeiouCcGgHhJjSsWwYy",
+     u"ÂÊÎÔÛâêîôû"
+     u"ĈĉĜĝĤĥĴĵŜŝŴŵŶŷ"},
+    // tilde
+    {0x0303, "ANOanoIiUu", u"ÃÑÕãñõĨĩŨũ"},
+    // macron
+    {0x0304, "AaEeIiOoUu", u"ĀāĒēĪīŌōŪū"},
+    // breve
+    {0x0306, "AaEeGgIiOoUu",
+     u"ĂăĔĕĞğĬĭŎŏŬŭ"},
+    // dot above
+    {0x0307, "CcEeGgIZz", u"ĊċĖėĠġİŻż"},
+    // diaeresis
+    {0x0308, "AEIOUaeiouyY",
+     u"ÄËÏÖÜäëïöüÿŸ"},
+    // ring above
+    {0x030A, "AaUu", u"ÅåŮů"},
+    // double acute
+    {0x030B, "OoUu", u"ŐőŰű"},
+    // caron
+    {0x030C, "CcDdEeLlNnRrSsTtZz",
+     u"ČčĎďĚěĽľŇňŘř"
+     u"ŠšŤťŽž"},
+    // cedilla
+    {0x0327, "CcGgKkLlNnRrSsTt",
+     u"ÇçĢģĶķĻļŅņŖŗ"
+     u"ŞşŢţ"},
+    // ogonek
+    {0x0328, "AaEeIiUu", u"ĄąĘęĮįŲų"},
+};
+
+// return the precomposed code point for base + mark, or 0 if we have none.
+static CodePoint composePair(CodePoint base, CodePoint mark)
+{
+  if (base > 0x7F) return 0;
+  for (const AccentRow& row : kAccentRows)
+  {
+    if (row.mark != mark) continue;
+    const char* p = strchr(row.bases, static_cast<char>(base));
+    return (p && *p) ? static_cast<CodePoint>(row.composed[p - row.bases]) : 0;
+  }
+  return 0;
+}
+
+TextFragment composeAccents(const TextFragment& frag)
+{
+  // U+0300..U+036F encode in UTF-8 with a lead byte of 0xCC or 0xCD. Most
+  // text has neither, and is returned as is.
+  const char* bytes = frag.getText();
+  size_t len = frag.lengthInBytes();
+  bool hasMark = false;
+  for (size_t i = 0; i < len; ++i)
+  {
+    unsigned char b = static_cast<unsigned char>(bytes[i]);
+    if ((b == 0xCC) || (b == 0xCD))
+    {
+      hasMark = true;
+      break;
+    }
+  }
+  if (!hasMark) return frag;
+
+  std::vector<CodePoint> in = textToCodePoints(sanitizeUTF8(frag));
+  std::vector<CodePoint> out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i)
+  {
+    CodePoint composed = (i + 1 < in.size()) ? composePair(in[i], in[i + 1]) : 0;
+    if (composed)
+    {
+      out.push_back(composed);
+      ++i;
+    }
+    else
+    {
+      out.push_back(in[i]);
+    }
+  }
+  return codePointsToText(out);
+}
+
 std::vector<TextFragment> split(TextFragment frag, CodePoint delimiter)
 {
   std::vector<TextFragment> output;

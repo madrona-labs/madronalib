@@ -61,6 +61,13 @@ TextFragment reduce(const TextFragment& frag, std::function<bool(CodePoint)> f);
 // return a TextFragment with all instances of toFind in frag replaced by toReplace.
 TextFragment replace(const TextFragment& frag, CodePoint toFind, CodePoint toReplace);
 
+// return a copy of frag in which each base letter followed by a combining
+// accent (U+0300..U+036F) is replaced by its single precomposed code point,
+// where one exists in Latin-1 or Latin Extended-A. Other text is unchanged.
+// Text renderers that draw one glyph per code point need this to place accents
+// in decomposed text, such as file names on macOS.
+TextFragment composeAccents(const TextFragment& frag);
+
 // given a fragment and a delimiter, return a std::vector of fragments
 // containing the texts between instances of the delimiter. If no delimiters are
 // found the original fragment is returned.
