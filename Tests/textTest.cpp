@@ -47,6 +47,42 @@ TEST_CASE("madronalib/core/text", "[text]")
   REQUIRE(textUtils::getExtension(footxt) == "txt");
 }
 
+TEST_CASE("madronalib/core/text/composeAccents", "[text]")
+{
+  using textUtils::composeAccents;
+
+  // decomposed, as macOS returns file names: u + U+0308
+  REQUIRE(composeAccents("Gru\xCC\x88nfeld") == TextFragment("Gr\xC3\xBCnfeld"));
+
+  // text with no combining marks is unchanged
+  REQUIRE(composeAccents("Grunfeld") == TextFragment("Grunfeld"));
+  REQUIRE(composeAccents("Gr\xC3\xBCnfeld") == TextFragment("Gr\xC3\xBCnfeld"));
+  REQUIRE(composeAccents("") == TextFragment(""));
+  const char* kobayashi("\xE5\xB0\x8F\xE6\x9E\x97\x20\xE5\xB0\x8A");
+  REQUIRE(composeAccents(kobayashi) == TextFragment(kobayashi));
+
+  // upper case, and a mark at the end of the text: U + diaeresis, e + acute
+  REQUIRE(composeAccents("U\xCC\x88" "be") == TextFragment("\xC3\x9C" "be"));
+  REQUIRE(composeAccents("cafe\xCC\x81") == TextFragment("caf\xC3\xA9"));
+
+  // Latin Extended-A: c + caron, o + double acute
+  REQUIRE(composeAccents("c\xCC\x8C") == TextFragment("\xC4\x8D"));
+  REQUIRE(composeAccents("o\xCC\x8B") == TextFragment("\xC5\x91"));
+
+  // a mark with no base, and a pair with no precomposed form, are left alone
+  REQUIRE(composeAccents("\xCC\x88u") == TextFragment("\xCC\x88u"));
+  REQUIRE(composeAccents("q\xCC\x88") == TextFragment("q\xCC\x88"));
+
+  // two marks in a row: the first composes, the second is left alone
+  REQUIRE(composeAccents("u\xCC\x88\xCC\x81") == TextFragment("\xC3\xBC\xCC\x81"));
+
+  // every table entry composes to a single code point
+  REQUIRE(composeAccents("A\xCC\x8A").lengthInCodePoints() == 1);
+  REQUIRE(composeAccents("z\xCC\x8C").lengthInCodePoints() == 1);
+  REQUIRE(composeAccents("y\xCC\x88") == TextFragment("\xC3\xBF"));
+  REQUIRE(composeAccents("Y\xCC\x88") == TextFragment("\xC5\xB8"));
+}
+
 TEST_CASE("madronalib/core/text/numbers", "[text]")
 {
   // basic round-trip: addFinalNumber then stripFinalNumber recovers original
