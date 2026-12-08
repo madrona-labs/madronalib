@@ -9,6 +9,7 @@
 #include "MLFileLogger.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -16,6 +17,8 @@
 
 #if ML_MAC || ML_LINUX
 #include <unistd.h>
+#elif ML_WINDOWS
+#include <direct.h>
 #endif
 
 using namespace ml;
@@ -260,6 +263,47 @@ TEST_CASE("madronalib/app/filelogger/directory-creation", "[filelogger]")
 #else
   // Skip on Windows for now
   WARN("Directory creation test skipped on Windows");
+#endif
+}
+
+TEST_CASE("madronalib/app/filelogger/file-name-is-not-a-directory", "[filelogger]")
+{
+  FileLogger logger;
+
+  SECTION("no directory in the path")
+  {
+    const char* testPath = "madronalib_test_no_directory.log";
+    std::remove(testPath);
+    logger.setPath(testPath);
+    REQUIRE(logger.enable());
+    logger.info("TEST", "No directory test");
+    logger.disable();
+    REQUIRE(readFileContents(testPath).find("No directory test") != std::string::npos);
+    std::remove(testPath);
+  }
+
+#if ML_WINDOWS
+  // the default path has backslashes only
+  SECTION("backslashes, with directories to create")
+  {
+    const std::string top = std::string(std::getenv("TEMP")) + "\\madronalib_test_subdir";
+    const std::string nested = top + "\\nested";
+    const std::string testPath = nested + "\\debug.log";
+    auto cleanUp = [&]()
+    {
+      std::remove(testPath.c_str());
+      _rmdir(testPath.c_str());  // what a failed run leaves
+      _rmdir(nested.c_str());
+      _rmdir(top.c_str());
+    };
+    cleanUp();
+    logger.setPath(testPath.c_str());
+    REQUIRE(logger.enable());
+    logger.info("TEST", "Backslash test");
+    logger.disable();
+    REQUIRE(readFileContents(testPath.c_str()).find("Backslash test") != std::string::npos);
+    cleanUp();
+  }
 #endif
 }
 
