@@ -102,16 +102,24 @@ void FileLogger::setPath(const char* path)
 
 bool FileLogger::ensureDirectoryExists(const char* filePath)
 {
-  // Extract directory path from file path
-  TextFragment dirPath = textUtils::getPath(TextFragment(filePath));
-  if (dirPath.lengthInBytes() == 0)
+  // Extract directory path from file path. Not textUtils::getPath(), which
+  // knows only '/' and returns a path without one whole: we would then create
+  // a directory with the log file's name.
+#if ML_WINDOWS
+  const char* separators = "/\\";
+#else
+  const char* separators = "/";
+#endif
+  std::string pathStr(filePath);
+  const size_t lastSeparator = pathStr.find_last_of(separators);
+  if (lastSeparator == std::string::npos || lastSeparator == 0)
   {
-    return true;  // Current directory, always exists
+    return true;  // Current or root directory, always exists
   }
+  pathStr.resize(lastSeparator);
 
 #if ML_WINDOWS
   // Windows: recursively create directories
-  std::string pathStr(dirPath.getText());
   for (size_t i = 0; i < pathStr.size(); ++i)
   {
     if (pathStr[i] == '/' || pathStr[i] == '\\')
@@ -124,8 +132,6 @@ bool FileLogger::ensureDirectoryExists(const char* filePath)
   return true;
 #else
   // POSIX: recursively create directories
-  std::string pathStr(dirPath.getText());
-
   // Build path incrementally, creating each level
   std::string currentPath;
   for (size_t i = 0; i < pathStr.size(); ++i)
@@ -148,7 +154,7 @@ bool FileLogger::ensureDirectoryExists(const char* filePath)
 
   // Check if directory now exists
   struct stat st;
-  return (stat(dirPath.getText(), &st) == 0 && S_ISDIR(st.st_mode));
+  return (stat(pathStr.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
 #endif
 }
 
