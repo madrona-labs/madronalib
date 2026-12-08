@@ -526,6 +526,7 @@ TextFragment replace(const TextFragment& frag, CodePoint toFind, CodePoint toRep
 
 // one row per combining mark: the base letters it can follow, and the
 // precomposed code point for each base in the same order.
+// Written as \u escapes: without /utf-8, MSVC misreads accented letters in source.
 struct AccentRow
 {
   CodePoint mark;
@@ -535,41 +536,42 @@ struct AccentRow
 
 static const AccentRow kAccentRows[] = {
     // grave
-    {0x0300, "AEIOUaeiou", u"ÀÈÌÒÙàèìòù"},
+    {0x0300, "AEIOUaeiou", u"\u00C0\u00C8\u00CC\u00D2\u00D9\u00E0\u00E8\u00EC\u00F2\u00F9"},
     // acute
     {0x0301, "AEIOUYaeiouyCcLlNnRrSsZz",
-     u"ÁÉÍÓÚÝáéíóúý"
-     u"ĆćĹĺŃńŔŕŚśŹź"},
+     u"\u00C1\u00C9\u00CD\u00D3\u00DA\u00DD\u00E1\u00E9\u00ED\u00F3\u00FA\u00FD"
+     u"\u0106\u0107\u0139\u013A\u0143\u0144\u0154\u0155\u015A\u015B\u0179\u017A"},
     // circumflex
     {0x0302, "AEIOUaeiouCcGgHhJjSsWwYy",
-     u"ÂÊÎÔÛâêîôû"
-     u"ĈĉĜĝĤĥĴĵŜŝŴŵŶŷ"},
+     u"\u00C2\u00CA\u00CE\u00D4\u00DB\u00E2\u00EA\u00EE\u00F4\u00FB"
+     u"\u0108\u0109\u011C\u011D\u0124\u0125\u0134\u0135\u015C\u015D\u0174\u0175"
+     u"\u0176\u0177"},
     // tilde
-    {0x0303, "ANOanoIiUu", u"ÃÑÕãñõĨĩŨũ"},
+    {0x0303, "ANOanoIiUu", u"\u00C3\u00D1\u00D5\u00E3\u00F1\u00F5\u0128\u0129\u0168\u0169"},
     // macron
-    {0x0304, "AaEeIiOoUu", u"ĀāĒēĪīŌōŪū"},
+    {0x0304, "AaEeIiOoUu", u"\u0100\u0101\u0112\u0113\u012A\u012B\u014C\u014D\u016A\u016B"},
     // breve
     {0x0306, "AaEeGgIiOoUu",
-     u"ĂăĔĕĞğĬĭŎŏŬŭ"},
+     u"\u0102\u0103\u0114\u0115\u011E\u011F\u012C\u012D\u014E\u014F\u016C\u016D"},
     // dot above
-    {0x0307, "CcEeGgIZz", u"ĊċĖėĠġİŻż"},
+    {0x0307, "CcEeGgIZz", u"\u010A\u010B\u0116\u0117\u0120\u0121\u0130\u017B\u017C"},
     // diaeresis
     {0x0308, "AEIOUaeiouyY",
-     u"ÄËÏÖÜäëïöüÿŸ"},
+     u"\u00C4\u00CB\u00CF\u00D6\u00DC\u00E4\u00EB\u00EF\u00F6\u00FC\u00FF\u0178"},
     // ring above
-    {0x030A, "AaUu", u"ÅåŮů"},
+    {0x030A, "AaUu", u"\u00C5\u00E5\u016E\u016F"},
     // double acute
-    {0x030B, "OoUu", u"ŐőŰű"},
+    {0x030B, "OoUu", u"\u0150\u0151\u0170\u0171"},
     // caron
     {0x030C, "CcDdEeLlNnRrSsTtZz",
-     u"ČčĎďĚěĽľŇňŘř"
-     u"ŠšŤťŽž"},
+     u"\u010C\u010D\u010E\u010F\u011A\u011B\u013D\u013E\u0147\u0148\u0158\u0159"
+     u"\u0160\u0161\u0164\u0165\u017D\u017E"},
     // cedilla
     {0x0327, "CcGgKkLlNnRrSsTt",
-     u"ÇçĢģĶķĻļŅņŖŗ"
-     u"ŞşŢţ"},
+     u"\u00C7\u00E7\u0122\u0123\u0136\u0137\u013B\u013C\u0145\u0146\u0156\u0157"
+     u"\u015E\u015F\u0162\u0163"},
     // ogonek
-    {0x0328, "AaEeIiUu", u"ĄąĘęĮįŲų"},
+    {0x0328, "AaEeIiUu", u"\u0104\u0105\u0118\u0119\u012E\u012F\u0172\u0173"},
 };
 
 // return the precomposed code point for base + mark, or 0 if we have none.
